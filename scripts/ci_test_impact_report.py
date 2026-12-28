@@ -67,12 +67,44 @@ def module_name(path: Path, tests: Path) -> str:
     return ".".join(["tests", *parts])
 
 
-def references(path: Path, tests: Path) -> set[str]:
+def pytest_plugin_dependencies(tree: ast.Module) -> tuple[set[str], bool]:
+    """Literal module-level pytest_plugins names, and whether any declaration is unresolved."""
+    names: set[str] = set()
+    unresolved = False
+    pending = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(target, ast.Name) and target.id == "pytest_plugins" for target in targets) and node.value is not None:
+                value = node.value
+                items = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+                for item in items:
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str) and (item.value.isidentifier() or DOTTED.fullmatch(item.value)):
+                        names.add(item.value.replace(":", "."))
+                    else:
+                        unresolved = True
+                continue
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "pytest_plugins":
+            unresolved = True
+            continue
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            receiver = node.func.value
+            if isinstance(receiver, ast.Name) and receiver.id == "pytest_plugins" and node.func.attr in {"append", "extend"}:
+                unresolved = True
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            pending.extend(ast.iter_child_nodes(node))
+    return names, unresolved
+
+
+def references(path: Path, tests: Path) -> tuple[set[str], set[str], bool]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     names: set[str] = set()
     package = module_name(path, tests)
     if path.name != "__init__.py":
         package = package.rpartition(".")[0]
+    plugins, unresolved_plugins = pytest_plugin_dependencies(tree)
+    names.update(plugins)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(alias.name for alias in node.names)
@@ -89,7 +121,7 @@ def references(path: Path, tests: Path) -> set[str]:
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and DOTTED.fullmatch(node.value):
             # Literal patch/import/uvicorn targets; computed strings remain unknown.
             names.add(node.value.replace(":", "."))
-    return names
+    return names, plugins, unresolved_plugins
 
 
 def matches(names: set[str], targets: set[str]) -> bool:
@@ -104,6 +136,7 @@ def matches(names: set[str], targets: set[str]) -> bool:
 def impacted_tests(repo: Path, impacted: set[str]) -> tuple[list[str], int, list[str]]:
     tests = repo / "backend/tests"
     sources: dict[Path, set[str]] = {}
+    session_plugins: set[str] = set()
     reasons: set[str] = set()
     for path in sorted(tests.rglob("*.py")):
         # A fork may add symlinks. The pilot reads only regular test sources.
@@ -111,9 +144,15 @@ def impacted_tests(repo: Path, impacted: set[str]) -> tuple[list[str], int, list
             reasons.add("test_source_unreadable")
             continue
         try:
-            sources[path] = references(path, tests)
+            names, plugins, unresolved_plugins = references(path, tests)
         except (OSError, UnicodeError, SyntaxError):
             reasons.add("test_source_unreadable")
+            continue
+        sources[path] = names
+        if path.name != "conftest.py":
+            session_plugins.update(plugins)
+        if unresolved_plugins:
+            reasons.add("unresolved_pytest_plugins")
 
     test_files = {path for path in sources if path.name.startswith("test_")}
     selected = set()
@@ -131,6 +170,11 @@ def impacted_tests(repo: Path, impacted: set[str]) -> tuple[list[str], int, list
             if path.name == "conftest.py":
                 reasons.add("affected_conftest")
                 selected.update(test for test in test_files if test.is_relative_to(path.parent))
+    # A plugin loaded by one test module can supply fixtures or hooks to any
+    # other module. Check the plugin itself after tracing all helper imports.
+    if matches(session_plugins, targets):
+        reasons.add("affected_pytest_plugin")
+        selected.update(test_files)
     return sorted(path.relative_to(repo / "backend").as_posix() for path in selected & test_files), len(test_files), sorted(reasons)
 
 
